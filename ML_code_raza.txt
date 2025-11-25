@@ -1,0 +1,511 @@
+raster_folder = "/data/raster_data"
+occurrence_path = "/data/training.xls"
+output_model_prefix = "output_dir_"
+
+# import important libraries
+import os
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import joblib
+import rasterio
+from rasterio.transform import rowcol
+from rasterio.warp import reproject, Resampling
+from pyproj import Transformer
+from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.neural_network import MLPClassifier
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import roc_auc_score, roc_curve, accuracy_score, precision_score, recall_score, f1_score
+from xgboost import XGBClassifier
+
+warnings.filterwarnings("ignore")
+
+# Optional: SHAP may be missing in some environments. We will import and handle gracefully.
+try:
+    import shap
+    has_shap = True
+except Exception as e:
+    print("shap import failed:", e)
+    has_shap = False
+
+
+# ------------------- raster helpers -------------------
+def load_multiple_rasters_aligned(folder_path):
+    files = sorted([f for f in os.listdir(folder_path) if f.lower().endswith(".tif")])
+    if len(files) == 0:
+        raise FileNotFoundError(f"No .tif files in {folder_path}")
+    rasters, band_names = [], []
+
+    ref_path = os.path.join(folder_path, files[0])
+    with rasterio.open(ref_path) as ref:
+        ref_arr, ref_transform, ref_crs, ref_bounds = ref.read(1), ref.transform, ref.crs, ref.bounds
+
+    rasters.append(ref_arr.astype(np.float32))
+    band_names.append(files[0])
+
+    for f in files[1:]:
+        path = os.path.join(folder_path, f)
+        with rasterio.open(path) as src:
+            dst = np.empty(ref_arr.shape, dtype=np.float32)
+            reproject(source=rasterio.band(src, 1), destination=dst,
+                      src_transform=src.transform, src_crs=src.crs,
+                      dst_transform=ref_transform, dst_crs=ref_crs,
+                      resampling=Resampling.bilinear)
+            rasters.append(dst)
+            band_names.append(f)
+
+    stacked = np.stack(rasters, axis=0)
+    return stacked, ref_transform, ref_crs, ref_bounds, band_names
+
+
+def load_occurrence_data(path):
+    if path.lower().endswith((".xls", ".xlsx")):
+        df = pd.read_excel(path)
+    else:
+        df = pd.read_csv(path)
+    df.columns = df.columns.str.lower().str.strip()
+    if "lon" not in df.columns or "lat" not in df.columns:
+        if "longitude" in df.columns and "latitude" in df.columns:
+            df.rename(columns={"longitude": "lon", "latitude": "lat"}, inplace=True)
+        else:
+            raise ValueError("CSV/XLS must contain lon/lat or longitude/latitude columns")
+    return df
+
+
+def extract_values_at_points(raster_data, transform, raster_crs, points_df, points_crs="EPSG:4326"):
+    transformer = Transformer.from_crs(points_crs, raster_crs, always_xy=True)
+    n_bands = raster_data.shape[0]
+    values = []
+    for _, row in points_df.iterrows():
+        lon, lat = float(row["lon"]), float(row["lat"])
+        x, y = transformer.transform(lon, lat)
+        try:
+            r, c = rowcol(transform, x, y)
+            if 0 <= r < raster_data.shape[1] and 0 <= c < raster_data.shape[2]:
+                vals = raster_data[:, r, c].astype(np.float32)
+            else:
+                vals = np.full(n_bands, np.nan)
+        except Exception:
+            vals = np.full(n_bands, np.nan)
+        values.append(vals)
+    return np.array(values)
+
+
+# ------------------- load data -------------------
+print("Loading rasters...")
+raster_data, transform, raster_crs, bounds, band_names = load_multiple_rasters_aligned(raster_folder)
+print(f"Loaded {len(band_names)} bands; shape: {raster_data.shape}")
+
+print("Loading occurrences...")
+occ_df = load_occurrence_data(occurrence_path)
+if "species" not in occ_df.columns:
+    raise ValueError("Species column missing. Provide 0/1 presence-absence labels.")
+
+print(f"Extracting environmental values at {len(occ_df)} points...")
+env_vals = extract_values_at_points(raster_data, transform, raster_crs, occ_df)
+col_names = [os.path.splitext(n)[0] for n in band_names]
+# create dataframe of extracted band values
+env_df = pd.DataFrame(env_vals, columns=col_names)
+env_df["Species"] = occ_df["species"].values
+
+# Drop rows where extraction failed (all-NaN in predictors)
+valid_mask = ~np.isnan(env_df.iloc[:, :-1]).all(axis=1)
+env_df = env_df.loc[valid_mask].reset_index(drop=True)
+
+# Map Species to 0/1 if needed
+if env_df["Species"].dtype == object:
+    uniq = env_df["Species"].unique()
+    if len(uniq) == 2:
+        mapping = {uniq[0]: 0, uniq[1]: 1}
+        env_df["Species"] = env_df["Species"].map(mapping)
+    else:
+        raise ValueError("Species column not binary.")
+
+
+# ------------------- prepare ML data -------------------
+X = env_df.drop(columns=["Species"]).astype(np.float32)
+y = env_df["Species"].astype(int)
+selected_features = X.columns.tolist()
+
+# Train/test split with stratify
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.3, random_state=42, stratify=y)
+scaler = StandardScaler()
+X_train_scaled = scaler.fit_transform(X_train)
+X_test_scaled = scaler.transform(X_test)
+
+auc_scores = {}
+training_metrics = {}
+
+
+def evaluate_model(name, model, X_train_use, X_test_use):
+    # Expect model to have predict_proba
+    y_test_proba = model.predict_proba(X_test_use)[:, 1]
+    auc_scores[name] = roc_auc_score(y_test, y_test_proba)
+    y_train_pred = model.predict(X_train_use)
+    training_metrics[name] = {
+        "Accuracy": accuracy_score(y_train, y_train_pred),
+        "Precision": precision_score(y_train, y_train_pred, zero_division=0),
+        "Recall": recall_score(y_train, y_train_pred, zero_division=0),
+        "F1-Score": f1_score(y_train, y_train_pred, zero_division=0)
+    }
+    return y_test_proba
+
+
+# ------------------- Grid search for models -------------------
+print("Running GridSearchCV for Random Forest...")
+rf_grid = GridSearchCV(
+    RandomForestClassifier(class_weight="balanced", random_state=42),
+    param_grid={"n_estimators": [100, 300, 500], "max_depth": [10, 20, None], "min_samples_split": [2, 5]},
+    cv=5, scoring="neg_log_loss", n_jobs=-1, verbose=1
+)
+rf_grid.fit(X_train, y_train)
+print(f"Best Random Forest params: {rf_grid.best_params_}")
+rf_proba = evaluate_model("Random Forest", rf_grid.best_estimator_, X_train, X_test)
+
+print("Running GridSearchCV for MLP...")
+# Explicitly set activation='relu' and random_state for reproducibility and add validation_fraction for early stopping
+mlp_base = MLPClassifier(max_iter=500, random_state=42, early_stopping=True, n_iter_no_change=10, activation='relu', validation_fraction=0.1)
+mlp_grid = GridSearchCV(
+    mlp_base,
+    param_grid={
+        # include the requested 3-hidden-layer architecture in the search, plus common single-layer options
+        "hidden_layer_sizes": [(64,), (128,), (256,), (256, 128, 64)],
+        "learning_rate_init": [0.001, 0.01],
+        "alpha": [0.0001, 0.001]
+    },
+    cv=5, scoring="neg_log_loss", n_jobs=-1, verbose=1
+)
+mlp_grid.fit(X_train_scaled, y_train)
+print(f"Best MLP architecture: {mlp_grid.best_params_.get('hidden_layer_sizes')}")
+mlp_proba = evaluate_model("MLP", mlp_grid.best_estimator_, X_train_scaled, X_test_scaled)
+
+print("Running GridSearchCV for XGBoost...")
+xgb_grid = GridSearchCV(
+    XGBClassifier(use_label_encoder=False, eval_metric="logloss", random_state=123),
+    param_grid={
+        "n_estimators": [100, 300, 500],
+        "max_depth": [3, 6, 9],
+        "learning_rate": [0.01, 0.1],
+        "colsample_bytree": [0.8, 1.0],
+        "scale_pos_weight": [1, 2]
+    },
+    cv=5, scoring="neg_log_loss", n_jobs=-1, verbose=1
+)
+xgb_grid.fit(X_train, y_train)
+print(f"Best XGBoost params: {xgb_grid.best_params_}")
+print(f"Best XGBoost scale_pos_weight: {xgb_grid.best_params_.get('scale_pos_weight', 'Not found')}")
+xgb_proba = evaluate_model("XGBoost", xgb_grid.best_estimator_, X_train, X_test)
+
+print("Running GridSearchCV for Logistic Regression...")
+lr_grid = GridSearchCV(
+    LogisticRegression(class_weight="balanced", solver="saga", max_iter=3000, random_state=42),
+    param_grid={"C": [0.1, 1, 10], "penalty": ["l1", "l2"]},
+    cv=5, scoring="neg_log_loss", n_jobs=-1, verbose=1
+)
+lr_grid.fit(X_train_scaled, y_train)
+print(f"Best Logistic Regression params: {lr_grid.best_params_}")
+lr_proba = evaluate_model("Logistic Regression", lr_grid.best_estimator_, X_train_scaled, X_test_scaled)
+
+
+# ------------------- Combined ROC Curve for All Four Models -------------------
+roc_data = {}
+# Use the probabilities already computed from evaluate_model (rf_proba, mlp_proba, xgb_proba, lr_proba)
+for name, proba in [("Random Forest", rf_proba), ("MLP", mlp_proba), ("XGBoost", xgb_proba), ("Logistic Regression", lr_proba)]:
+    fpr, tpr, _ = roc_curve(y_test, proba)
+    roc_data[name] = (fpr, tpr, auc_scores[name])
+
+plt.figure(figsize=(10, 8))
+for name, (fpr, tpr, auc) in roc_data.items():
+    plt.plot(fpr, tpr, label=f"{name}: (AUC={auc:.3f})")
+plt.plot([0, 1], [0, 1], "k--", lw=2)
+plt.xlabel("False Positive Rate")
+plt.ylabel("True Positive Rate")
+plt.title("ROC Curves (All Models)")
+plt.legend(loc="lower right")
+plt.grid(alpha=0.4)
+plt.savefig("roc_curve_raza.png", dpi=300)
+plt.close()
+
+
+# ------------------- Print training & test metrics -------------------
+print("\nTraining Metrics:")
+for model, metrics in training_metrics.items():
+    print(f"\n{model}:")
+    for k, v in metrics.items():
+        print(f"  {k}: {v:.3f}")
+
+print("\nTest AUC Scores:")
+for model, auc in auc_scores.items():
+    print(f"  {model}: {auc:.3f}")
+
+
+# ------------------- Suitability classification -------------------
+print("\nClassifying habitat suitability for each model (Low/Moderate/High)...")
+import numpy as _np
+
+
+def classify_suitability(probabilities):
+    """Classify probabilities into suitability classes"""
+    classes = _np.empty(len(probabilities), dtype=object)
+    classes[probabilities <= 0.5] = "Low"
+    classes[(probabilities > 0.5) & (probabilities <= 0.7)] = "Moderate"
+    classes[probabilities > 0.7] = "High"
+    return classes
+
+
+models_info = [
+    ("Random Forest", rf_grid.best_estimator_, False),
+    ("MLP", mlp_grid.best_estimator_, True),
+    ("XGBoost", xgb_grid.best_estimator_, False),
+    ("Logistic Regression", lr_grid.best_estimator_, True)
+]
+
+suitability_summary = {}
+for name, model, scaled in models_info:
+    if scaled:
+        proba = model.predict_proba(X_test_scaled)[:, 1]
+    else:
+        proba = model.predict_proba(X_test)[:, 1]
+    suitability_classes = classify_suitability(proba)
+    unique, counts = _np.unique(suitability_classes, return_counts=True)
+    suitability_summary[name] = dict(zip(unique, counts))
+    print(f"\n{name} Suitability Distribution:")
+    for cls, cnt in zip(unique, counts):
+        print(f"  {cls}: {cnt} samples ({cnt/len(proba)*100:.1f}%)")
+
+# Save suitability results (probabilities + class) for each model to CSVs
+for name, model, scaled in models_info:
+    if scaled:
+        proba = model.predict_proba(X_test_scaled)[:, 1]
+    else:
+        proba = model.predict_proba(X_test)[:, 1]
+    classes = classify_suitability(proba)
+    out_df = X_test.copy().reset_index(drop=True)
+    out_df['true'] = y_test.reset_index(drop=True)
+    out_df['probability'] = proba
+    out_df['suitability_class'] = classes
+    out_df.to_csv(f"{output_model_prefix}{name.replace(' ', '_').lower()}_suitability.csv", index=False)
+
+
+# ------------------- Enhanced SHAP analysis for ALL models -------------------
+if has_shap:
+    try:
+        print("\n" + "="*50)
+        print("COMPREHENSIVE SHAP ANALYSIS FOR ALL MODELS")
+        print("="*50)
+        
+        # SHAP analysis for each model
+        models_for_shap = [
+            ("Random Forest", rf_grid.best_estimator_, X_test, False, "tree"),
+            ("XGBoost", xgb_grid.best_estimator_, X_test, False, "tree"),
+            ("MLP", mlp_grid.best_estimator_, X_test_scaled, True, "kernel"),
+            ("Logistic Regression", lr_grid.best_estimator_, X_test_scaled, True, "linear")
+        ]
+        
+        shap_results = {}
+        
+        for model_name, model, X_data, is_scaled, explainer_type in models_for_shap:
+            print(f"\nComputing SHAP values for {model_name}...")
+            
+            try:
+                # Select appropriate explainer
+                if explainer_type == "tree":
+                    explainer = shap.TreeExplainer(model)
+                elif explainer_type == "linear":
+                    explainer = shap.LinearExplainer(model, X_data)
+                else:  # kernel explainer for MLP
+                    explainer = shap.KernelExplainer(model.predict_proba, X_data[:100])  # Sample for speed
+                
+                # Compute SHAP values
+                if explainer_type == "kernel":
+                    shap_values = explainer.shap_values(X_data[:200])  # Limit for performance
+                    if isinstance(shap_values, list):
+                        shap_values_presence = shap_values[1]
+                    else:
+                        shap_values_presence = shap_values
+                else:
+                    shap_values = explainer.shap_values(X_data)
+                    if isinstance(shap_values, list) and len(shap_values) == 2:
+                        shap_values_presence = shap_values[1]  # Use class 1 (presence)
+                    else:
+                        shap_values_presence = shap_values
+                
+                # Create and save summary plot
+                plt.figure(figsize=(10, 8))
+                shap.summary_plot(shap_values_presence, X_data, 
+                                feature_names=selected_features, 
+                                show=False, plot_size=None)
+                plt.title(f"SHAP Summary Plot - {model_name}", fontsize=16, fontweight='bold')
+                plt.tight_layout()
+                plt.savefig(f"shap_summary_{model_name.replace(' ', '_').lower()}.png", 
+                           dpi=300, bbox_inches='tight')
+                plt.close()
+                print(f"  ✅ Saved: shap_summary_{model_name.replace(' ', '_').lower()}.png")
+                
+                # Create and save bar plot
+                plt.figure(figsize=(10, 6))
+                shap.summary_plot(shap_values_presence, X_data, 
+                                feature_names=selected_features, 
+                                show=False, plot_type="bar", plot_size=None)
+                plt.title(f"SHAP Feature Importance - {model_name}", fontsize=14, fontweight='bold')
+                plt.tight_layout()
+                plt.savefig(f"shap_bar_{model_name.replace(' ', '_').lower()}.png", 
+                           dpi=300, bbox_inches='tight')
+                plt.close()
+                print(f"  ✅ Saved: shap_bar_{model_name.replace(' ', '_').lower()}.png")
+                
+                # Calculate feature importance
+                shap_importance = pd.DataFrame({
+                    'feature': selected_features,
+                    'shap_importance': np.abs(shap_values_presence).mean(axis=0)
+                }).sort_values('shap_importance', ascending=False)
+                
+                # Store results
+                shap_results[model_name] = {
+                    'importance_df': shap_importance,
+                    'shap_values': shap_values_presence,
+                    'explainer': explainer
+                }
+                
+                # Print top features
+                print(f"  Top 5 Features for {model_name}:")
+                for i, row in shap_importance.head().iterrows():
+                    print(f"    {row['feature']}: {row['shap_importance']:.4f}")
+                
+                # Save individual SHAP importance to CSV
+                shap_importance.to_csv(f"shap_importance_{model_name.replace(' ', '_').lower()}.csv", index=False)
+                print(f"  ✅ Saved: shap_importance_{model_name.replace(' ', '_').lower()}.csv")
+                
+            except Exception as e:
+                print(f"  ❌ Error in {model_name} SHAP analysis: {e}")
+                continue
+        
+        # ------------------- Comparative SHAP Analysis -------------------
+        print("\n" + "="*50)
+        print("COMPARATIVE SHAP ANALYSIS")
+        print("="*50)
+        
+        # Create comparative feature importance plot
+        plt.figure(figsize=(12, 8))
+        models_to_compare = list(shap_results.keys())
+        colors = plt.cm.Set3(np.linspace(0, 1, len(models_to_compare)))
+        
+        for i, model_name in enumerate(models_to_compare):
+            importance_df = shap_results[model_name]['importance_df']
+            top_features = importance_df.head(10)  # Top 10 features
+            plt.barh(np.arange(len(top_features)) + i*0.2, 
+                    top_features['shap_importance'], 
+                    height=0.2, label=model_name, color=colors[i],
+                    alpha=0.8)
+        
+        plt.yticks(np.arange(10) + 0.3, top_features['feature'])
+        plt.xlabel('Mean |SHAP value|')
+        plt.title('Comparative Feature Importance Across Models (Top 10 Features)')
+        plt.legend()
+        plt.gca().invert_yaxis()
+        plt.tight_layout()
+        plt.savefig("comparative_shap_importance.png", dpi=300, bbox_inches='tight')
+        plt.close()
+        print("✅ Saved: comparative_shap_importance.png")
+        
+        # Create feature importance correlation matrix
+        if len(shap_results) > 1:
+            # Combine importance scores
+            importance_dfs = []
+            for model_name, result in shap_results.items():
+                df = result['importance_df'].copy()
+                df['model'] = model_name
+                df = df.rename(columns={'shap_importance': model_name})
+                importance_dfs.append(df[['feature', model_name]])
+            
+            # Merge all importance scores
+            merged_importance = importance_dfs[0]
+            for df in importance_dfs[1:]:
+                merged_importance = pd.merge(merged_importance, df, on='feature', how='outer')
+            
+            # Calculate correlation matrix
+            corr_matrix = merged_importance.set_index('feature').corr()
+            
+            # Plot correlation heatmap
+            plt.figure(figsize=(8, 6))
+            im = plt.imshow(corr_matrix, cmap='coolwarm', vmin=-1, vmax=1)
+            plt.colorbar(im, fraction=0.046, pad=0.04)
+            plt.xticks(range(len(corr_matrix.columns)), corr_matrix.columns, rotation=45)
+            plt.yticks(range(len(corr_matrix.columns)), corr_matrix.columns)
+            plt.title('Correlation of Feature Importance Across Models')
+            
+            # Add correlation values as text
+            for i in range(len(corr_matrix.columns)):
+                for j in range(len(corr_matrix.columns)):
+                    plt.text(j, i, f'{corr_matrix.iloc[i, j]:.2f}', 
+                            ha='center', va='center', fontweight='bold')
+            
+            plt.tight_layout()
+            plt.savefig("shap_importance_correlation.png", dpi=300, bbox_inches='tight')
+            plt.close()
+            print("✅ Saved: shap_importance_correlation.png")
+            
+            # Save combined SHAP importance
+            merged_importance.to_csv("combined_shap_importance_all_models.csv", index=False)
+            print("✅ Saved: combined_shap_importance_all_models.csv")
+        
+        # Save SHAP results for later use
+        shap_save_data = {}
+        for model_name, result in shap_results.items():
+            shap_save_data[model_name] = {
+                'importance_df': result['importance_df'],
+                # Note: Not saving raw SHAP values as they can be large
+            }
+        
+        joblib.dump(shap_save_data, output_model_prefix + "shap_results.pkl")
+        print("✅ Saved: shap_results.pkl")
+        
+        print("\nðﾟﾎﾉ SHAP analysis completed for all models!")
+        
+    except Exception as e:
+        print(f"❌ Comprehensive SHAP analysis failed: {e}")
+else:
+    print("SHAP not available in this environment; skip comprehensive SHAP analysis.")
+
+
+# ------------------- Model configuration summary -------------------
+print("\n" + "=" * 60)
+print("FINAL MODEL CONFIGURATIONS")
+print("=" * 60)
+
+print(f"\nRandom Forest:")
+print(f"  Best n_estimators: {rf_grid.best_params_.get('n_estimators')}")
+print(f"  Best max_depth: {rf_grid.best_params_.get('max_depth')}")
+print(f"  Best min_samples_split: {rf_grid.best_params_.get('min_samples_split')}")
+
+print(f"\nMLP:")
+print(f"  Best architecture: {mlp_grid.best_params_.get('hidden_layer_sizes')}")
+print(f"  Best learning rate: {mlp_grid.best_params_.get('learning_rate_init')}")
+print(f"  Best alpha (L2): {mlp_grid.best_params_.get('alpha')}")
+
+print(f"\nXGBoost:")
+print(f"  Best n_estimators: {xgb_grid.best_params_.get('n_estimators')}")
+print(f"  Best max_depth: {xgb_grid.best_params_.get('max_depth')}")
+print(f"  Best learning_rate: {xgb_grid.best_params_.get('learning_rate')}")
+print(f"  Best scale_pos_weight: {xgb_grid.best_params_.get('scale_pos_weight')}")
+
+print(f"\nLogistic Regression:")
+print(f"  Best C: {lr_grid.best_params_.get('C')}")
+print(f"  Best penalty: {lr_grid.best_params_.get('penalty')}")
+
+
+# ------------------- Save best models and artifacts -------------------
+joblib.dump(rf_grid.best_estimator_, output_model_prefix + "rf_model.pkl")
+joblib.dump(mlp_grid.best_estimator_, output_model_prefix + "mlp_model.pkl")
+joblib.dump(xgb_grid.best_estimator_, output_model_prefix + "xgb_model.pkl")
+joblib.dump(lr_grid.best_estimator_, output_model_prefix + "lr_model.pkl")
+joblib.dump(scaler, output_model_prefix + "scaler.pkl")
+print("\nAll best models and scaler saved.")
+
+# Save suitability summary as a single CSV for quick reference
+pd.DataFrame(suitability_summary).fillna(0).astype(int).to_csv(output_model_prefix + "suitability_summary.csv")
+
+print("Done.")
